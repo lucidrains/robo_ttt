@@ -56,6 +56,10 @@ def safe_div(num, den, eps = 1e-8):
         return num / den.clamp(min = eps)
     return num / max(den, eps)
 
+def inv_softplus(t):
+    t = t.float() if is_tensor(t) else tensor(t, dtype = torch.float)
+    return t + torch.log(-torch.expm1(-t))
+
 def cast_tuple(val, length = 1):
     if isinstance(val, tuple):
         return val
@@ -149,7 +153,9 @@ class MemoryKeyValueBind(Module):
         learned_forget = True,
         rotary_embed_qk = True,
         rope_kwargs: dict = dict(theta = 10000),
-        select_tokens_slice = None # optional custom slice of tokens within chunk to bind to memory (e.g. slice(1, None) to omit joint state or register tokens)
+        select_tokens_slice = None, # optional custom slice of tokens within chunk to bind to memory (e.g. slice(1, None) to omit joint state or register tokens)
+        init_lr = 1e-2,
+        init_muon_lr = 1e-1
     ):
         super().__init__()
 
@@ -190,7 +196,7 @@ class MemoryKeyValueBind(Module):
 
         # learning rate
 
-        self.learnable_lr = Parameter(tensor(1e-2))
+        self.learnable_lr = Parameter(inv_softplus(init_lr))
 
         # maybe muon update
 
@@ -198,7 +204,7 @@ class MemoryKeyValueBind(Module):
         self.muon_param_names = set()
 
         if muon_update:
-            self.muon_learnable_lr = Parameter(tensor(1e-1))
+            self.muon_learnable_lr = Parameter(inv_softplus(init_muon_lr))
 
             self.muon_param_names = set(
                 param_name for param_name, param in self.base_memory_params.items()
@@ -728,7 +734,9 @@ class RoboTTT(Module):
 
                 assert output.ndim == 3, f'module output must be 3d tensor of shape (batch * time, action_chunk_len, dim), but got shape {output.shape} for module "{module.__class__.__name__}"'
 
-                prev_fast_weight = layer_fast_weights[idx]
+                # read from entry state so multi-step denoising only commits the final substep
+
+                prev_fast_weight = prev_fast_weights[idx]
 
                 # ttt memory forward
 
@@ -738,7 +746,7 @@ class RoboTTT(Module):
 
                 # policy consumes the module output modulated with the ttt memory output
 
-                out = output + pack_batch_time(ttt_memory_out) if exists(ttt_memory_out) else output
+                out = pack_batch_time(ttt_memory_out) if exists(ttt_memory_out) else output
                 all_action_chunks[idx] = unpack_batch_time(out)
 
                 return out

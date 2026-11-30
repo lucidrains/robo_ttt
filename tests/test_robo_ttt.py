@@ -478,6 +478,18 @@ def test_multistep_denoising_sample():
 
     assert actions.shape == (2, 32, 4)
     assert len(fast_weights) == 1
+    assert fast_weights[0].step == 1
+
+    _, fast_weights2 = model.sample(
+        prompt_token_ids = prompt_token_ids,
+        video_hiddens = video_hiddens,
+        joint_state = joint_state,
+        steps = 4,
+        batch_size = 2,
+        prev_fast_weights = fast_weights,
+        return_fast_weights = True
+    )
+    assert fast_weights2[0].step == 2
 
 def test_pi_zero_robo_ttt():
     from pi_zero_pytorch import PiZero
@@ -814,7 +826,7 @@ def test_fwpkm_memory_e2e():
 
     assert actions_t1.shape == (2, 32, 4)
     assert len(fast_weights1) == 5
-    assert fast_weights1[2].step == 2
+    assert fast_weights1[2].step == 1
 
 def test_fwa_memory_e2e():
     from fast_weight_attention import FastWeightAttention
@@ -899,7 +911,7 @@ def test_fwa_memory_e2e():
 
     assert actions_t1.shape == (2, 32, 4)
     assert len(fast_weights1) == 5
-    assert fast_weights1[2].step == 2
+    assert fast_weights1[2].step == 1
 
 @param('state_arg', ['video_hiddens', 'joint_state'])
 @param('slice_tokens', [False, True])
@@ -980,3 +992,45 @@ def test_next_latent_forward_dynamics(state_arg, slice_tokens):
     assert actions_t1.shape == (2, 32, 4)
     assert len(fast_weights1) == 1
     assert pred_next_latent.shape == (2, dim_state if exists(dim_state) else dim)
+
+def test_learnable_lr_inv_softplus_init():
+    import torch.nn.functional as F
+    from robo_ttt import MemoryKeyValueBind
+
+    dim = 16
+    mem_net = nn.Sequential(nn.Linear(dim, 32), nn.GELU(), nn.Linear(32, dim))
+    memory = MemoryKeyValueBind(dim, mem_net, muon_update = True, init_lr = 1e-2, init_muon_lr = 1e-1)
+
+    assert torch.allclose(F.softplus(memory.learnable_lr), torch.tensor(1e-2), atol = 1e-5)
+    assert torch.allclose(F.softplus(memory.muon_learnable_lr), torch.tensor(1e-1), atol = 1e-5)
+
+def test_robo_ttt_identity_at_zero_layerscale():
+    from robo_ttt import RoboTTT, MemoryKeyValueBind, TTTWrapper
+
+    dim = 16
+    memory = MemoryKeyValueBind(dim, nn.Sequential(nn.Linear(dim, 32), nn.GELU(), nn.Linear(32, dim)))
+    wrapper = TTTWrapper(dim, memory = memory)
+    wrapper.memory_out_layerscale.data.zero_()
+
+    class ToyPolicy(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer = nn.Linear(dim, dim)
+
+        def forward(self, obs, time = None, return_unreduced_loss = False):
+            return self.layer(obs).mean(dim = (-1, -2))
+
+    policy = ToyPolicy()
+    model = RoboTTT(
+        policy,
+        ttt_wrapper = wrapper,
+        ttt_module_paths = ('layer',),
+        batch_time_arg = 'obs',
+        times_arg = 'time'
+    )
+
+    obs = torch.randn(2, 3, 4, dim)
+    out_ttt = model(obs = obs)
+    out_base = policy(obs = obs.reshape(6, 4, dim)).reshape(2, 3)
+
+    assert torch.allclose(out_ttt, out_base, atol = 1e-6)
