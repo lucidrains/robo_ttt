@@ -137,6 +137,65 @@ actions_t1, fast_weights1 = model.sample(
 )
 ```
 
+### Full Policy Wrapper with π₀ (`pi-zero-pytorch`)
+
+Wrapping `π0` from [pi-zero-pytorch](https://github.com/lucidrains/pi-zero-pytorch) with `RoboTTT`:
+
+```python
+import torch
+from torch import nn
+
+from pi_zero_pytorch import π0
+from robo_ttt import RoboTTT, MemoryKeyValueBind, TTTWrapper
+
+memory = MemoryKeyValueBind(
+    512,
+    nn.Sequential(nn.Linear(512, 1024), nn.GELU(), nn.Linear(1024, 512))
+)
+ttt_wrapper = TTTWrapper(512, memory = memory)
+
+policy = π0(
+    dim = 512,
+    num_tokens = 20_000,
+    dim_action_input = 6,
+    dim_joint_state = 12,
+    depth = 2
+)
+
+model = RoboTTT(
+    policy,
+    ttt_wrapper = ttt_wrapper,
+    ttt_module_paths = ('layers.0.2', 'layers.1.2'),
+    batch_time_arg = 0,
+    expand_time_args = (1,),
+    times_arg = 'times'
+)
+
+# sequence of t = 3 timesteps (batch = 2, time = 3)
+
+vision = torch.randn(2, 3, 16, 512)
+commands = torch.randint(0, 20_000, (2, 16))
+joint_state = torch.randn(2, 3, 12)
+actions = torch.randn(2, 3, 32, 6)
+loss_mask = torch.tensor([[True, False, True], [False, True, True]])
+
+loss, _ = model(vision, commands, joint_state, actions, loss_mask = loss_mask)
+loss.backward()
+
+# rollout one timestep at a time
+
+obs_vision = torch.randn(2, 16, 512)
+obs_joint_state = torch.randn(2, 12)
+
+sampled_actions, fast_weights = model.sample(
+    obs_vision,
+    commands,
+    obs_joint_state,
+    trajectory_length = 32,
+    return_fast_weights = True
+)
+```
+
 ### Next Latent Forward Dynamics (A → Sₜ₊₁)
 
 Forward dynamics modeling in latent representation space across consecutive action chunks, supervising action generation with next-state representation prediction without raw pixel reconstruction ([Xu et al., 2026](https://arxiv.org/abs/2609.09630)).

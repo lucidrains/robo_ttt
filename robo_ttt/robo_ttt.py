@@ -159,6 +159,8 @@ class MemoryKeyValueBind(Module):
     ):
         super().__init__()
 
+        self.dim = dim
+        self.use_delta_fast_weights = True
         self.select_tokens_slice = select_tokens_slice
 
         # query key values
@@ -180,7 +182,6 @@ class MemoryKeyValueBind(Module):
         # the memory
 
         self.memory = memory_net
-        self.base_memory_params = dict(memory_net.named_parameters())
 
         def _retrieve(params, inputs):
             return functional_call(memory_net, params, (inputs,))
@@ -216,15 +217,22 @@ class MemoryKeyValueBind(Module):
         self.learned_forget = learned_forget
 
         if learned_forget:
+            forget_proj = nn.Linear(dim * 2, 1)
+            nn.init.constant_(forget_proj.bias, 2.)
+
             self.to_forget_gate = nn.Sequential(
-                Reduce('b n d -> b d', 'mean'),
+                Reduce('b ... d -> b d', 'mean'),
                 nn.RMSNorm(dim),
                 nn.Linear(dim, dim * 2),
                 nn.SiLU(),
-                nn.Linear(dim * 2, 1),
+                forget_proj,
                 nn.Sigmoid(),
                 Rearrange('b 1 -> b')
             )
+
+    @property
+    def base_memory_params(self):
+        return dict(self.memory.named_parameters())
 
     def forward(
         self,
@@ -284,6 +292,8 @@ class MemoryKeyValueBind(Module):
         if muon_update:
             muon_lr = F.softplus(self.muon_learnable_lr)
 
+        should_forget = should_forget and exists(fast_weights)
+
         if should_forget:
             forget_gate = self.to_forget_gate(tokens)
 
@@ -291,13 +301,14 @@ class MemoryKeyValueBind(Module):
 
         for name, delta_weights in delta_fast_weights.items():
 
-            if should_forget:
-                delta_weights = multiply('b ..., b -> b ...', delta_weights, forget_gate)
-
             if muon_update and name in self.muon_param_names:
                 delta_weights = newtonschulz5(delta_weights) * muon_lr
             else:
                 delta_weights = delta_weights * lr
+
+            if should_forget:
+                decay = multiply('b ..., b -> b ...', fast_weights[name], 1. - forget_gate)
+                delta_weights = delta_weights - decay
 
             updated_delta_fast_weights[name] = delta_weights
 
@@ -310,7 +321,7 @@ class MemoryKeyValueBind(Module):
         retrieved = self.retrieve(next_memory_params, q)
 
         if exists(self.select_tokens_slice):
-            full_retrieved = tokens.new_zeros(tokens.shape)
+            full_retrieved = tokens.new_zeros(tokens.shape, dtype = retrieved.dtype)
             full_retrieved[..., self.select_tokens_slice, :] = retrieved
             retrieved = full_retrieved
 
@@ -323,11 +334,11 @@ class fwPKMWrapper(Module):
         self,
         fw_pkm: Module,
         *,
-        use_delta_fast_weights = True
+        use_delta_fast_weights = False
     ):
         super().__init__()
         self.fw_pkm = fw_pkm
-        self.dim = getattr(fw_pkm, 'dim', None)
+        self.dim = fw_pkm.dim
         self.use_delta_fast_weights = use_delta_fast_weights
 
     def forward(
@@ -342,7 +353,7 @@ class fwPKMWrapper(Module):
         if exists(prev_fast_weights):
             fw = normalize_memory(prev_fast_weights).fast_weights
             if exists(fw):
-                past_memories = Memories(fw['memory_values'], fw['keys']) if isinstance(fw, dict) else fw
+                past_memories = Memories(**fw) if isinstance(fw, dict) else fw
 
         out, next_memories = self.fw_pkm(
             tokens,
@@ -350,9 +361,12 @@ class fwPKMWrapper(Module):
             return_next_memories = True
         )
 
+        if not self.use_delta_fast_weights:
+            return out, next_memories._asdict()
+
         mv, keys = next_memories.memory_values, next_memories.keys
 
-        if self.use_delta_fast_weights and exists(past_memories):
+        if exists(past_memories):
             mv = mv - past_memories.memory_values
             keys = keys - past_memories.keys
 
@@ -371,7 +385,7 @@ class fWAWrapper(Module):
     ):
         super().__init__()
         self.fwa = fwa
-        self.dim = getattr(fwa, 'dim', None)
+        self.dim = fwa.dim
         self.use_delta_fast_weights = use_delta_fast_weights
 
     def forward(
@@ -403,6 +417,7 @@ class fWAWrapper(Module):
 
         if self.use_delta_fast_weights and exists(past_state):
             next_memories = {k: v - past_state.memory[k] for k, v in next_memories.items()}
+            next_memories['token_count'] = next_state.token_count - past_state.token_count
         else:
             next_memories['token_count'] = next_state.token_count
 
@@ -429,7 +444,8 @@ class TTTWrapper(Module):
         self.select_tokens_slice = select_tokens_slice
         self.tbptt_step_size = tbptt_step_size
         self.memory_out_layerscale = nn.Parameter(torch.randn(dim) * 1e-4)
-        self.use_delta_fast_weights = default(use_delta_fast_weights, getattr(self.memory, 'use_delta_fast_weights', True))
+        memory_uses_delta = memory.use_delta_fast_weights if hasattr(memory, 'use_delta_fast_weights') else True
+        self.use_delta_fast_weights = default(use_delta_fast_weights, memory_uses_delta)
 
     def forward(
         self,
@@ -459,7 +475,7 @@ class TTTWrapper(Module):
             memory_out, delta_fast_weights = self.memory(input_chunk, curr_memory)
 
             if exists(self.select_tokens_slice):
-                full_memory_out = action_chunk.new_zeros(action_chunk.shape)
+                full_memory_out = action_chunk.new_zeros(action_chunk.shape, dtype = memory_out.dtype)
                 full_memory_out[..., self.select_tokens_slice, :] = memory_out
                 memory_out = full_memory_out
 
@@ -618,6 +634,7 @@ class RoboTTT(Module):
         times_arg: ArgKey | None = 'time',
         unreduced_loss_arg: ArgKey | None = 'return_unreduced_loss',
         loss_arg: ArgKey = 0,
+        sample_fn: Callable | None = None,
         sample_action_times_fn: Callable | None = None,
         predict_next_latent: bool = False,
         dim_state: int | None = None,
@@ -627,7 +644,7 @@ class RoboTTT(Module):
     ):
         super().__init__()
         self.model = model
-        self.ttt_wrapper = ttt_wrapper
+        self.sample_fn = default(sample_fn, model.sample if hasattr(model, 'sample') else model)
 
         # arg keys
 
@@ -685,8 +702,7 @@ class RoboTTT(Module):
             assert len(self.ttt_wrappers) > 0, 'at least one ttt wrapper is required for next latent prediction'
 
             action_wrapper = self.ttt_wrappers[self.action_module_index]
-            layerscale = getattr(action_wrapper, 'memory_out_layerscale', None)
-            dim = default(getattr(action_wrapper, 'dim', None), layerscale.shape[0] if exists(layerscale) else None)
+            dim = action_wrapper.dim if hasattr(action_wrapper, 'dim') else None
 
             assert exists(dim), f'could not infer dimension from wrapper of type {action_wrapper.__class__.__name__}, please set .dim or pass in next_latent_predictor'
 
@@ -715,11 +731,13 @@ class RoboTTT(Module):
         assert len(prev_fast_weights) == len(self.ttt_wrappers)
         return tuple(normalize_memory(fw) for fw in prev_fast_weights)
 
-    def _forward_with_ttt(self, fn: Callable, args: tuple, kwargs: dict, time: int, prev_fast_weights):
+    def _forward_with_ttt(self, fn: Callable, args: tuple, kwargs: dict, batch: int, time: int, prev_fast_weights):
         handles = []
         layer_fast_weights = list(prev_fast_weights)
         all_action_chunks = [None] * len(self.ttt_wrappers)
         hook_call_counts = [0] * len(self.ttt_wrappers)
+
+        bt = batch * time
 
         # helpers for packing and unpacking time into batch dimension
 
@@ -737,6 +755,22 @@ class RoboTTT(Module):
                 # read from entry state so multi-step denoising only commits the final substep
 
                 prev_fast_weight = prev_fast_weights[idx]
+
+                # handle candidate-expanded passes (e.g. PiZero explorative modeling xm_candidates > 1)
+                # where batch * time is repeated k times as (b t k)
+
+                out_bt = output.shape[0]
+
+                if out_bt != bt:
+                    assert divisible_by(out_bt, bt), f'expected batch * time dimension to be a multiple of {bt}, got {out_bt}'
+                    num_candidates = out_bt // bt
+
+                    action_chunks = rearrange(output, '(b t k) n d -> (b k) t n d', b = batch, t = time, k = num_candidates)
+                    cand_fast_weights = tree_map_tensor(lambda t: repeat(t, 'b ... -> (b k) ...', k = num_candidates), prev_fast_weight.fast_weights)
+                    cand_prev_memory = Memory(cand_fast_weights, prev_fast_weight.step)
+
+                    ttt_memory_out, _, _ = ttt_wrapper(action_chunks, prev_fast_weights = cand_prev_memory)
+                    return rearrange(ttt_memory_out, '(b k) t n d -> (b t k) n d', b = batch, k = num_candidates) if exists(ttt_memory_out) else output
 
                 # ttt memory forward
 
@@ -776,7 +810,7 @@ class RoboTTT(Module):
         kwargs: dict
     ):
         target = get_arg(args, kwargs, self.batch_time_arg)
-        assert is_tensor(target) and target.ndim >= 2, f'batch_time_arg target must be a tensor of at least 2 dimensions'
+        assert is_tensor(target) and target.ndim >= 2, 'batch_time_arg target must be a tensor of at least 2 dimensions'
         batch, time = target.shape[:2]
 
         def pack_batch_time(t):
@@ -810,7 +844,7 @@ class RoboTTT(Module):
         # auto unsqueeze time dimension 1 for single-timestep sampling inputs if flag is set
 
         if auto_unsqueeze_time:
-            unsqueeze_time = lambda t: rearrange(t, 'b ... -> b 1 ...')
+            unsqueeze_time = lambda t: rearrange(t, 'b ... -> b 1 ...') if t.ndim > 0 else t
 
             args, kwargs = map_args(args, kwargs, lambda key, val: val if key in self.non_temporal_keys else tree_map_tensor(unsqueeze_time, val))
 
@@ -826,7 +860,7 @@ class RoboTTT(Module):
 
         def transform_arg(key, val):
             if key in self.expand_time_args:
-                return tree_map_tensor(lambda t: repeat(t, 'b ... -> (b t) ...', t = time), val)
+                return tree_map_tensor(lambda t: repeat(t, 'b ... -> (b t) ...', t = time) if t.ndim > 0 else t, val)
             if key in self.omit_time_args:
                 return val
             return tree_map_tensor(pack_batch_time, val)
@@ -838,14 +872,14 @@ class RoboTTT(Module):
 
         # forward model with ttt hooks
 
-        out, next_fast_weights, action_chunks = self._forward_with_ttt(fn, packed_args, packed_kwargs, time, prev_fast_weights)
+        out, next_fast_weights, action_chunks = self._forward_with_ttt(fn, packed_args, packed_kwargs, batch, time, prev_fast_weights)
 
         # unpack time
 
         out = tree_map_tensor(unpack_batch_time, out)
 
         if auto_unsqueeze_time:
-            out = tree_map_tensor(lambda t: rearrange(t, 'b 1 ... -> b ...'), out)
+            out = tree_map_tensor(lambda t: rearrange(t, 'b 1 ... -> b ...') if t.ndim > 1 and t.shape[1] == 1 else t, out)
             action_chunks = rearrange(action_chunks, 'b 1 ... -> b ...') if exists(action_chunks) else None
 
         return out, next_fast_weights, action_chunks
@@ -854,17 +888,14 @@ class RoboTTT(Module):
     def _sample(
         self,
         *args,
-        sample_fn_name = None,
+        sample_fn: Callable | None = None,
         prev_fast_weights = None,
         auto_unsqueeze_time = True,
         return_fast_weights = False,
         return_pred_next_latent = False,
         **kwargs
     ):
-        # resolve sample fn
-
-        sample_fn_name = default(sample_fn_name, 'sample' if hasattr(self.model, 'sample') else ('sample_actions' if hasattr(self.model, 'sample_actions') else '__call__'))
-        sample_fn = getattr(self.model, sample_fn_name) if sample_fn_name != '__call__' else self.model
+        sample_fn = default(sample_fn, self.sample_fn)
 
         out, next_fast_weights, action_chunks = self._forward_with_time_packing(
             sample_fn,
@@ -961,7 +992,7 @@ class RoboTTT(Module):
         # loss masking for imitation / dagger distillation - section 3.3
 
         if exists(loss_mask):
-            assert loss_mask.ndim == 2, f'loss_mask must be 2d tensor of shape (batch, time)'
+            assert loss_mask.ndim == 2, 'loss_mask must be 2d tensor of shape (batch, time)'
             loss = masked_mean(loss, loss_mask)
 
         # next latent prediction (forward dynamics A -> S(t+1))

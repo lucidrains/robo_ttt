@@ -1034,3 +1034,286 @@ def test_robo_ttt_identity_at_zero_layerscale():
     out_base = policy(obs = obs.reshape(6, 4, dim)).reshape(2, 3)
 
     assert torch.allclose(out_ttt, out_base, atol = 1e-6)
+
+def test_readme_pi_zero_example():
+    from pi_zero_pytorch import π0
+    from robo_ttt import RoboTTT, MemoryKeyValueBind, TTTWrapper
+
+    dim = 32
+    memory = MemoryKeyValueBind(
+        dim,
+        nn.Sequential(nn.Linear(dim, 64), nn.GELU(), nn.Linear(64, dim))
+    )
+    ttt_wrapper = TTTWrapper(dim, memory = memory)
+
+    policy = π0(
+        dim = dim,
+        num_tokens = 128,
+        dim_action_input = 6,
+        dim_joint_state = 12,
+        depth = 2,
+        dim_head = 8,
+        heads = 4
+    )
+
+    model = RoboTTT(
+        policy,
+        ttt_wrapper = ttt_wrapper,
+        ttt_module_paths = ('layers.0.2', 'layers.1.2'),
+        batch_time_arg = 0,
+        expand_time_args = (1,),
+        times_arg = 'times'
+    )
+
+    vision = torch.randn(2, 3, 8, dim)
+    commands = torch.randint(0, 128, (2, 8))
+    joint_state = torch.randn(2, 3, 12)
+    actions = torch.randn(2, 3, 16, 6)
+    loss_mask = torch.tensor([[True, False, True], [False, True, True]])
+
+    loss, _ = model(vision, commands, joint_state, actions, loss_mask = loss_mask)
+    assert loss.ndim == 0
+    loss.backward()
+
+    obs_vision = torch.randn(2, 8, dim)
+    obs_joint_state = torch.randn(2, 12)
+
+    sampled_actions1, fast_weights1 = model.sample(
+        obs_vision,
+        commands,
+        obs_joint_state,
+        trajectory_length = 16,
+        steps = 3,
+        show_pbar = False,
+        return_fast_weights = True
+    )
+
+    assert sampled_actions1.shape == (2, 16, 6)
+    assert len(fast_weights1) == 2
+    assert all(fw.step == 1 for fw in fast_weights1)
+
+    sampled_actions2, fast_weights2 = model.sample(
+        obs_vision,
+        commands,
+        obs_joint_state,
+        trajectory_length = 16,
+        steps = 3,
+        show_pbar = False,
+        prev_fast_weights = fast_weights1,
+        return_fast_weights = True
+    )
+
+    assert sampled_actions2.shape == (2, 16, 6)
+    assert all(fw.step == 2 for fw in fast_weights2)
+
+def test_pi_zero_value_expert_qgf_and_kwargs():
+    from pi_zero_pytorch import π0
+    from robo_ttt import RoboTTT, MemoryKeyValueBind, TTTWrapper
+
+    dim = 32
+    policy = π0(
+        dim = dim,
+        num_tokens = 64,
+        dim_action_input = 4,
+        dim_joint_state = 6,
+        depth = 2,
+        dim_head = 8,
+        heads = 4,
+        has_value_expert = True
+    )
+
+    memory = MemoryKeyValueBind(dim, nn.Sequential(nn.Linear(dim, 64), nn.GELU(), nn.Linear(64, dim)))
+    wrapper = TTTWrapper(dim, memory = memory)
+
+    model = RoboTTT(
+        policy,
+        ttt_wrapper = wrapper,
+        ttt_module_paths = ('layers.0.2', 'layers.1.2'),
+        batch_time_arg = 'images',
+        expand_time_args = ('token_ids',),
+        times_arg = 'times'
+    )
+
+    vision = torch.randn(2, 3, 8, dim)
+    commands = torch.randint(0, 64, (2, 8))
+    joint_state = torch.randn(2, 3, 6)
+    actions = torch.randn(2, 3, 8, 4)
+    returns = torch.rand(2, 3) * -1.
+    loss_mask = torch.ones(2, 3, dtype = torch.bool)
+
+    (loss, _), fw = model(
+        images = vision,
+        token_ids = commands,
+        joint_state = joint_state,
+        actions = actions,
+        returns = returns,
+        loss_mask = loss_mask,
+        return_fast_weights = True
+    )
+
+    loss.backward()
+    assert all(m.step == 3 for m in fw)
+
+    # sample using forward-style keyword `joint_state` + 0D advantage_quantiles tensor + QGF
+
+    sampled, fw1 = model.sample(
+        images = vision[:, 0],
+        token_ids = commands,
+        joint_state = joint_state[:, 0],
+        trajectory_length = 8,
+        advantage_quantiles = torch.tensor(0.9),
+        qgf_scale = 0.05,
+        steps = 3,
+        show_pbar = False,
+        return_fast_weights = True
+    )
+
+    assert sampled.shape == (2, 8, 4)
+    assert all(m.step == 1 for m in fw1)
+
+def test_pi_zero_xm_candidates_and_pi05_dim_action():
+    from pi_zero_pytorch import π0
+    from robo_ttt import RoboTTT, MemoryKeyValueBind, TTTWrapper
+
+    dim = 32
+    dim_action = 16
+
+    policy = π0(
+        dim = dim,
+        dim_action = dim_action,
+        num_tokens = 64,
+        dim_action_input = 4,
+        dim_joint_state = 6,
+        depth = 2,
+        dim_head = 8,
+        heads = 4,
+        pi05 = True,
+        xm_candidates = 3
+    )
+
+    memory = MemoryKeyValueBind(dim_action, nn.Sequential(nn.Linear(dim_action, 32), nn.GELU(), nn.Linear(32, dim_action)))
+    wrapper = TTTWrapper(dim_action, memory = memory)
+
+    model = RoboTTT(
+        policy,
+        ttt_wrapper = wrapper,
+        ttt_module_paths = ('layers.0.2', 'layers.1.2'),
+        batch_time_arg = 0,
+        expand_time_args = (1,),
+        times_arg = 'times',
+        predict_next_latent = True,
+        state_arg = 0,
+        dim_state = dim
+    )
+
+    vision = torch.randn(2, 3, 8, dim)
+    commands = torch.randint(0, 64, (2, 8))
+    joint_state = torch.randn(2, 3, 6)
+    actions = torch.randn(2, 3, 8, 4)
+    loss_mask = torch.ones(2, 3, dtype = torch.bool)
+
+    (loss, _), fw = model(vision, commands, joint_state, actions, loss_mask = loss_mask, return_fast_weights = True)
+    loss.backward()
+
+    # ensure fast weights keep batch size 2 (not corrupted by xm_candidates expansion)
+    assert all(v.shape[0] == 2 for m in fw for v in m.fast_weights.values())
+
+    # chaining fast weights into sample must succeed
+    sampled, fw_next, pred_nl = model.sample(
+        vision[:, 0],
+        commands,
+        joint_state[:, 0],
+        trajectory_length = 8,
+        steps = 3,
+        show_pbar = False,
+        prev_fast_weights = fw,
+        return_fast_weights = True,
+        return_pred_next_latent = True
+    )
+
+    assert sampled.shape == (2, 8, 4)
+    assert pred_nl.shape == (2, dim)
+    assert all(m.step == 4 for m in fw_next)
+
+def test_no_unused_template_wrapper_parameters():
+    from robo_ttt import RoboTTT, MemoryKeyValueBind, TTTWrapper
+
+    dim = 16
+    memory = MemoryKeyValueBind(dim, nn.Sequential(nn.Linear(dim, 32), nn.GELU(), nn.Linear(32, dim)))
+    wrapper = TTTWrapper(dim, memory = memory)
+
+    class ToyPolicy(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer = nn.Linear(dim, dim)
+
+        def forward(self, obs, time = None, return_unreduced_loss = False):
+            return (self.layer(obs) ** 2).mean(dim = (-1, -2))
+
+    policy = ToyPolicy()
+    model = RoboTTT(
+        policy,
+        ttt_wrapper = wrapper,
+        ttt_module_paths = ('layer',),
+        batch_time_arg = 'obs',
+        times_arg = 'time'
+    )
+
+    assert set(model.parameters()) == set(policy.parameters()) | set(model.ttt_wrappers.parameters())
+
+    loss = model(obs = torch.randn(2, 3, 4, dim), loss_mask = torch.ones(2, 3, dtype = torch.bool))
+    loss.backward()
+
+    assert all(exists(p.grad) for p in model.parameters() if p.requires_grad)
+
+def test_forget_gate_with_muon_update():
+    from robo_ttt import MemoryKeyValueBind, TTTWrapper
+
+    dim = 16
+    mem_net = nn.Sequential(nn.Linear(dim, 32), nn.GELU(), nn.Linear(32, dim))
+    memory = MemoryKeyValueBind(dim, mem_net, muon_update = True, learned_forget = True)
+    wrapper = TTTWrapper(dim, memory = memory)
+
+    chunks = torch.randn(2, 4, 4, dim)
+    out, _, _ = wrapper(chunks)
+    out.pow(2).mean().backward()
+
+    forget_grads = [p.grad for p in memory.to_forget_gate.parameters()]
+    assert all(exists(g) and g.abs().sum() > 0 for g in forget_grads)
+
+def test_fwpkm_updates_memories_across_chunks():
+    from fast_weight_product_key_memory import fwPKM
+    from robo_ttt import fwPKMWrapper, TTTWrapper
+
+    dim = 16
+    pkm = fwPKM(dim = dim, chunk_size = 8, num_memories = 16 * 16, dim_queries_keys = 16, dim_values = 16)
+    wrapper = TTTWrapper(dim, memory = fwPKMWrapper(pkm))
+
+    # 3 timesteps x 4 tokens = 12 tokens > chunk_size (8), so fwPKM must store into memory_values
+    chunks = torch.randn(2, 3, 4, dim)
+    out_multi, fw_multi, _ = wrapper(chunks)
+
+    assert fw_multi.fast_weights['memory_values'].abs().sum() > 0
+    assert fw_multi.fast_weights['token_count'] == 12
+
+    # verify sequential equivalence
+    seq_outs = []
+    curr_fw = None
+    for chunk in chunks.unbind(dim = 1):
+        out_t, curr_fw, _ = wrapper(chunk, prev_fast_weights = curr_fw)
+        seq_outs.append(out_t)
+
+    assert torch.allclose(out_multi, torch.stack(seq_outs, dim = 1), atol = 1e-5)
+
+def test_fwa_wrapper_delta_fast_weights():
+    from fast_weight_attention import FastWeightAttention
+    from robo_ttt import fWAWrapper, TTTWrapper
+
+    dim = 16
+    fwa = FastWeightAttention(dim = dim, dim_head = 8, heads = 2, causal = True)
+    wrapper = TTTWrapper(dim, memory = fWAWrapper(fwa, use_delta_fast_weights = True))
+
+    chunks = torch.randn(2, 3, 4, dim)
+    out, fw, _ = wrapper(chunks)
+    assert out.shape == chunks.shape
+    assert fw.fast_weights['token_count'] == 12
